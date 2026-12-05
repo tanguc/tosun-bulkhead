@@ -1,6 +1,6 @@
 # tosun-bulkhead
 
-A [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) scheduler plugin that splits credentials into scopes, so one gateway can hold your personal accounts and a client's accounts without a request from one side ever being served by the other side's credentials. Part of tosun. The plugin registers as `account-scope`, the id used in the gateway config below.
+A [tosun-gateway](https://github.com/tanguc/tosun-gateway) scheduler plugin that splits credentials into scopes, so one gateway can hold your personal accounts and a client's accounts without a request from one side ever being served by the other side's credentials. Part of tosun. The plugin registers as `account-scope`, the id used in the gateway config below.
 
 The plugin never picks a credential. For each selection it either returns `Handled: false` with `ExcludeCandidates` listing every credential outside the request's scope, or rejects the request when it cannot place it. After an exclusion the host runs its normal selection (affinity, priority, round robin, cooldowns) on what is left. When nothing is left, the host answers `auth_not_found` (HTTP 503).
 
@@ -76,6 +76,6 @@ go test -tags e2e ./e2e                                          # end to end, m
 CGO_ENABLED=1 go build -buildmode=c-shared -o bin/account-scope.dylib .
 ```
 
-`go.mod` replaces the upstream gateway module with the [tanguc/CLIProxyAPI](https://github.com/tanguc/CLIProxyAPI) fork at a pinned tag, so the plugin compiles against the scheduler contract the gateway runs. Point a `go.work` `replace` at a local checkout to build against unreleased fork changes.
+`go.mod` pins the gateway module at a released tag, so the plugin compiles against the scheduler contract the gateway runs. Point a `go.work` `replace` at a local checkout to build against unreleased fork changes.
 
 The end-to-end test (`e2e/`, build tag `e2e`) builds `cmd/server` once from the fork source Go resolves for this module (override with `CPA_FORK_DIR`, or pass a built `CPA_SERVER_BIN`) along with the plugin, then runs each gateway under `/tmp/cas*` with a scratch `HOME`, a random port, `-local-model`, and `sandbox-exec` denying all outbound traffic except localhost. Five `openai-compatibility` providers point at a mock upstream in the test process that records which provider path and upstream key each request hit. Besides the isolation checks it runs a gateway without the plugin, which must cross scopes so the checks cannot pass by accident, gateways whose required plugin is a broken file or refuses its config, which must exit without serving, and a gateway whose plugin is disabled by a config reload, which must answer 503 without reaching an upstream. Every process is killed in cleanup and checked with `pgrep`. `CPA_E2E_KEEP=1` keeps the scratch directories.
