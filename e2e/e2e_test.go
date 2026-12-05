@@ -127,7 +127,7 @@ func TestMain(m *testing.M) {
 		forkDir := os.Getenv("TOSUN_GATEWAY_DIR")
 		if forkDir == "" {
 			// the gateway source the plugin builds against: the go.mod replace, or a go.work override
-			cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/tanguc/tosun-gateway/v8")
+			cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/tanguc/tosun-gateway")
 			cmd.Dir = moduleDir
 			out, err := cmd.Output()
 			if err != nil {

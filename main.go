@@ -14,7 +14,7 @@ import (
 	"errors"
 	"unsafe"
 
-	"github.com/tanguc/tosun-gateway/v8/sdk/pluginabi"
+	"github.com/tanguc/tosun-gateway/sdk/pluginabi"
 )
 
 // cgo's C.GoBytes takes a signed C int

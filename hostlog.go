@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/tanguc/tosun-gateway/v8/sdk/pluginabi"
+	"github.com/tanguc/tosun-gateway/sdk/pluginabi"
 )
 
 // copy of the host API table handed to tosun_plugin_init, in C memory
