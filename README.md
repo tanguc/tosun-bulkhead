@@ -1,10 +1,32 @@
 # tosun-bulkhead
 
-A [tosun-gateway](https://github.com/tanguc/tosun-gateway) scheduler plugin that splits credentials into scopes, so one gateway can hold your personal accounts and a client's accounts without a request from one side ever being served by the other side's credentials. Part of tosun. The plugin registers as `account-scope`, the id used in the gateway config below.
+Keeps two sets of AI accounts apart inside one gateway. If you run your personal subscriptions and a client's accounts behind the same [tosun-gateway](https://github.com/tanguc/tosun-gateway), tosun-bulkhead makes sure a request from one side is never served by the other side's credentials: personal work never burns the client's quota, and the client's prompts never reach your personal accounts.
 
-The plugin never picks a credential. For each selection it either returns `Handled: false` with `ExcludeCandidates` listing every credential outside the request's scope, or rejects the request when it cannot place it. After an exclusion the host runs its normal selection (affinity, priority, round robin, cooldowns) on what is left. When nothing is left, the host answers `auth_not_found` (HTTP 503).
+It is a gateway scheduler plugin. In the gateway config it registers as `account-scope`.
 
-It needs the gateway fork with two host changes: exclusions survive a cooldown that ends while the plugin decides, and `plugins.require` stops the gateway from serving without the plugin.
+## The tosun stack
+
+- [tosun-gateway](https://github.com/tanguc/tosun-gateway): one local endpoint for all your AI providers
+- [tosun-bar](https://github.com/tanguc/tosun-bar): menu bar usage and quotas across every account
+- [tosun-logbook](https://github.com/tanguc/tosun-logbook): durable archive of every request and response
+- [tosun-bulkhead](https://github.com/tanguc/tosun-bulkhead): keeps one set of accounts sealed off from another inside a gateway
+
+## How it works
+
+Every credential belongs to a scope, chosen by file-name globs. Every request belongs to the scope of the client key it authenticated with. The plugin never picks a credential itself: for each selection it hands the gateway the list of credentials outside the request's scope to exclude, and the gateway runs its normal selection (affinity, priority, round robin, cooldowns) on what is left. When nothing is left, the gateway answers `auth_not_found` (HTTP 503). A request that can't be placed with certainty is rejected instead of falling back to the default scope.
+
+## Requirements
+
+tosun-gateway 0.1.0 or later. The plugin relies on two gateway features: `plugins.require`, which stops the gateway from serving without the plugin, and exclusions that survive a cooldown ending while the plugin decides.
+
+## Install
+
+```sh
+CGO_ENABLED=1 go build -buildmode=c-shared -o account-scope.dylib .   # .so on Linux
+cp account-scope.dylib "<gateway plugin dir>/"
+```
+
+Then add the configuration below to the gateway config and restart the gateway. With `require` set, the gateway refuses to start if the plugin is missing or rejects its config.
 
 ## Configuration
 
@@ -28,13 +50,13 @@ plugins:
 - `scopes.<name>.client_keys_sha256`: SHA-256 of each client key (the gateway's `access.api-keys` entry) that belongs to the scope. Compute it with `printf %s "$KEY" | shasum -a 256`. Hashes are case-insensitive and one hash can only belong to one scope.
 - `default_scope`: every credential and request not matched by a listed scope. It may also appear under `scopes` with its own globs or key hashes.
 
-Scope names are lower case. Unknown fields, including the old `tag_header`, make the config invalid.
+Scope names are lower case. Unknown fields make the config invalid.
 
 ## Classification
 
 A credential belongs to the one scope whose globs match its ID, or to the default scope when none match. A credential matched by two scopes is excluded for every request and logged.
 
-For a request, the host passes `caller_scope`, a hash of the client key it authenticated. The plugin looks for that key in `Authorization` (bearer or raw, parsed like the host does), `x-api-key` and `x-goog-api-key`, and uses its scope, or the default scope when the key is in no scope list. No header can select a scope on its own.
+For a request, the gateway passes `caller_scope`, a hash of the client key it authenticated. The plugin looks for that key in `Authorization` (bearer or raw, parsed like the gateway does), `x-api-key` and `x-goog-api-key`, and uses its scope, or the default scope when the key is in no scope list. No header can select a scope on its own.
 
 The request is rejected (`account_scope_unplaceable`) when:
 
@@ -42,28 +64,27 @@ The request is rejected (`account_scope_unplaceable`) when:
 - the headers carry keys that belong to different scopes, including a listed key next to the authenticated one
 - the plugin refused a reconfigure; every request is rejected until a valid config arrives
 
-When the host sends no `caller_scope` (no client authentication configured), the header keys decide alone: one scope is used, two scopes are rejected, none is the default scope.
+When the gateway sends no `caller_scope` (no client authentication configured), the header keys decide alone: one scope is used, two scopes are rejected, none is the default scope.
 
-A credential that must be excluded but has a blank or padded ID also rejects the request (`account_scope_unavailable`): the host compares IDs untrimmed against a trimmed exclusion set.
+A credential that must be excluded but has a blank or padded ID also rejects the request (`account_scope_unavailable`): the gateway compares IDs untrimmed against a trimmed exclusion set.
 
-Rejections reach the client as HTTP 500 with the code in the error message, because the host gives scheduler rejections no status of their own.
+Rejections reach the client as HTTP 500 with the code in the error message, because the gateway gives scheduler rejections no status of their own.
 
 Warnings go through the gateway logger (`host.log`, with the request ID) and fall back to stderr. They carry a reason and at most 8 hex characters of a hash. Keys, header values, bodies and credential IDs are never logged. Each reason is logged at most once a minute with a suppressed count.
 
 ## Threat model
 
-The boundary protects against a request authenticated with one scope's client key being served by another scope's upstream credentials. Both directions matter: personal work must not consume the client's accounts, and the client's prompts must not reach personal accounts. A request that cannot be placed with certainty fails instead of falling back to the default scope.
+The boundary protects against a request authenticated with one scope's client key being served by another scope's upstream credentials, in both directions.
 
-The trust anchor is the client key the host authenticated. Anyone who holds a scope's key is entitled to that scope; adding another scope's key to the same request gets it rejected.
+The trust anchor is the client key the gateway authenticated. Anyone who holds a scope's key is entitled to that scope; adding another scope's key to the same request gets it rejected.
 
-`plugins.require: ["account-scope"]` closes the case where the plugin is absent. Without it, a refused registration (invalid config, missing metadata, host schema older than 11), a load failure or a disabled plugin only logs a warning and the gateway keeps serving with no isolation. With it, the gateway does not start, and if the plugin stops being active later every request gets HTTP 503 `required plugin account-scope is not active`.
+`plugins.require: ["account-scope"]` closes the case where the plugin is absent. Without it, a refused registration (invalid config, missing metadata, an older plugin schema), a load failure or a disabled plugin only logs a warning and the gateway keeps serving with no isolation. With it, the gateway does not start, and if the plugin stops being active later every request gets HTTP 503 `required plugin account-scope is not active`.
 
 What the plugin cannot see:
 
 - Home mode (`home.enabled`) selects credentials without consulting scheduler plugins.
 - A model-router plugin that routes to its own executor and credentials bypasses selection.
 - Another scheduler plugin that runs before this one and returns `Handled: true` with an auth ID wins. Keep this plugin the first scheduler by priority, or the only one.
-- A scheduler plugin that delegates to a built-in scheduler is not covered by the cooldown fix; this plugin never delegates.
 - Management API calls that name a credential directly are not filtered. They need the management key, which is outside this boundary.
 
 Cooldown errors and `/v1/models` still describe the other scope's models and cooldown state to any client.
@@ -71,11 +92,14 @@ Cooldown errors and `/v1/models` still describe the other scope's models and coo
 ## Build and test
 
 ```sh
-go vet ./... && go test -race ./...                              # unit tests
-go test -tags e2e ./e2e                                          # end to end, macOS only (sandbox-exec)
-CGO_ENABLED=1 go build -buildmode=c-shared -o bin/account-scope.dylib .
+go vet ./... && go test -race ./...    # unit tests
+go test -tags e2e ./e2e                # end to end, macOS only (sandbox-exec)
 ```
 
-`go.mod` pins the gateway module at a released tag, so the plugin compiles against the scheduler contract the gateway runs. Point a `go.work` `replace` at a local checkout to build against unreleased fork changes.
+`go.mod` pins tosun-gateway at a released version, so the plugin compiles against the scheduler contract the gateway runs. To build against an unreleased gateway checkout, add a `go.work` with a `replace` pointing at it.
 
-The end-to-end test (`e2e/`, build tag `e2e`) builds `cmd/server` once from the fork source Go resolves for this module (override with `TOSUN_GATEWAY_DIR`, or pass a built `TOSUN_GATEWAY_BIN`) along with the plugin, then runs each gateway under `/tmp/cas*` with a scratch `HOME`, a random port, `-local-model`, and `sandbox-exec` denying all outbound traffic except localhost. Five `openai-compatibility` providers point at a mock upstream in the test process that records which provider path and upstream key each request hit. Besides the isolation checks it runs a gateway without the plugin, which must cross scopes so the checks cannot pass by accident, gateways whose required plugin is a broken file or refuses its config, which must exit without serving, and a gateway whose plugin is disabled by a config reload, which must answer 503 without reaching an upstream. Every process is killed in cleanup and checked with `pgrep`. `TOSUN_E2E_KEEP=1` keeps the scratch directories.
+The end-to-end test (`e2e/`, build tag `e2e`) builds the gateway once from the source Go resolves for this module (override with `TOSUN_GATEWAY_DIR`, or pass a built `TOSUN_GATEWAY_BIN`) along with the plugin. It runs each gateway under `/tmp/cas*` with a scratch `HOME`, a random port, `-local-model`, and `sandbox-exec` denying all outbound traffic except localhost. Five `openai-compatibility` providers point at a mock upstream in the test process that records which provider path and upstream key each request hit. Besides the isolation checks it runs a gateway without the plugin, which must cross scopes so the checks cannot pass by accident; gateways whose required plugin is a broken file or refuses its config, which must exit without serving; and a gateway whose plugin is disabled by a config reload, which must answer 503 without reaching an upstream. Every process is killed in cleanup and checked with `pgrep`. `TOSUN_E2E_KEEP=1` keeps the scratch directories.
+
+## Versioning
+
+Semantic versioning, starting at 0.1.0. Each release names the minimum tosun-gateway version it needs.
