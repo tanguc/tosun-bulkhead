@@ -8,4 +8,3 @@ require (
 )
 
 require github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
-
