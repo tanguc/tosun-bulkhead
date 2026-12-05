@@ -27,7 +27,7 @@ import (
 
 const (
 	personalKey = "sk-e2e-personal-client-7f3a"
-	workKey   = "sk-e2e-work-client-91bc"
+	workKey     = "sk-e2e-work-client-91bc"
 )
 
 // sandbox: no outbound network except localhost, no mDNS (DNS) either
@@ -98,10 +98,10 @@ func compatID(provider, key, base string) string {
 	return "openai-compatibility:" + provider + ":" + hex.EncodeToString(h.Sum(nil))[:12]
 }
 
-func goBuild(dir string, args ...string) error {
+func goBuild(dir string, env []string, args ...string) error {
 	cmd := exec.Command("go", append([]string{"build", "-trimpath"}, args...)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=readonly", "CGO_ENABLED=1")
+	cmd.Env = append(append(os.Environ(), "GOFLAGS=-mod=readonly", "CGO_ENABLED=1"), env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("go build %v in %s: %v\n%s", args, dir, err, out)
 	}
@@ -124,10 +124,10 @@ func TestMain(m *testing.M) {
 		}
 		defer os.RemoveAll(buildDir)
 		moduleDir, _ := filepath.Abs("..")
-		forkDir := os.Getenv("CPA_FORK_DIR")
+		forkDir := os.Getenv("TOSUN_GATEWAY_DIR")
 		if forkDir == "" {
 			// the gateway source the plugin builds against: the go.mod replace, or a go.work override
-			cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/router-for-me/CLIProxyAPI/v8")
+			cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/tanguc/tosun-gateway/v8")
 			cmd.Dir = moduleDir
 			out, err := cmd.Output()
 			if err != nil {
@@ -136,16 +136,16 @@ func TestMain(m *testing.M) {
 			}
 			forkDir = strings.TrimSpace(string(out))
 		}
-		serverBin = os.Getenv("CPA_SERVER_BIN")
+		serverBin = os.Getenv("TOSUN_GATEWAY_BIN")
 		if serverBin == "" {
-			serverBin = filepath.Join(buildDir, "cliproxyapi")
-			if err := goBuild(forkDir, "-o", serverBin, "./cmd/server"); err != nil {
+			serverBin = filepath.Join(buildDir, "tosun-gateway")
+			if err := goBuild(forkDir, []string{"GOWORK=off"}, "-o", serverBin, "./cmd/server"); err != nil {
 				fmt.Println(err)
 				return 1
 			}
 		}
 		pluginLib = filepath.Join(buildDir, "account-scope.dylib")
-		if err := goBuild(moduleDir, "-buildmode=c-shared", "-o", pluginLib, "."); err != nil {
+		if err := goBuild(moduleDir, nil, "-buildmode=c-shared", "-o", pluginLib, "."); err != nil {
 			fmt.Println(err)
 			return 1
 		}
@@ -180,7 +180,7 @@ func startGateway(t *testing.T, m mode) *gateway {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if os.Getenv("CPA_E2E_KEEP") == "" {
+		if os.Getenv("TOSUN_E2E_KEEP") == "" {
 			_ = os.RemoveAll(scratch)
 		}
 	})
@@ -504,13 +504,13 @@ func TestAccountScopeEndToEnd(t *testing.T) {
 		expectRejected(t, "personal bearer + work x-goog-api-key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + personalKey, "x-goog-api-key": workKey}, chatBody("shared"))
 	})
 	t.Run("a scope-like header does not select a scope", func(t *testing.T) {
-		expectOnly(t, "personal key with X-CPA-Scope work", openaiChat, "shared", map[string]string{"Authorization": "Bearer " + personalKey, "X-CPA-Scope": "work"}, 6, false)
+		expectOnly(t, "personal key with X-Tosun-Scope work", openaiChat, "shared", map[string]string{"Authorization": "Bearer " + personalKey, "X-Tosun-Scope": "work"}, 6, false)
 		expectOnly(t, "work key in two headers", openaiChat, "shared", map[string]string{"Authorization": "Bearer " + workKey, "x-api-key": workKey}, 6, true)
 	})
 	t.Run("session affinity holds inside each scope", func(t *testing.T) {
 		for _, tc := range []struct {
-			name   string
-			key    string
+			name string
+			key  string
 			work bool
 		}{{"personal", personalKey, false}, {"work", workKey, true}} {
 			bound := map[string]bool{}

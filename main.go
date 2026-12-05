@@ -3,9 +3,9 @@ package main
 /*
 #include "cabi.h"
 
-extern int cliproxyPluginCall(char*, uint8_t*, size_t, cliproxy_buffer*);
-extern void cliproxyPluginFree(void*, size_t);
-extern void cliproxyPluginShutdown(void);
+extern int tosunPluginCall(char*, uint8_t*, size_t, tosun_buffer*);
+extern void tosunPluginFree(void*, size_t);
+extern void tosunPluginShutdown(void);
 */
 import "C"
 
@@ -14,7 +14,7 @@ import (
 	"errors"
 	"unsafe"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/tanguc/tosun-gateway/v8/sdk/pluginabi"
 )
 
 // cgo's C.GoBytes takes a signed C int
@@ -22,21 +22,21 @@ const maxRPCBytes = (1 << 31) - 1
 
 func main() {}
 
-//export cliproxy_plugin_init
-func cliproxy_plugin_init(host *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api) C.int {
+//export tosun_plugin_init
+func tosun_plugin_init(host *C.tosun_host_api, plugin *C.tosun_plugin_api) C.int {
 	if host == nil || host.abi_version != C.uint32_t(pluginabi.ABIVersion) || plugin == nil {
 		return 1
 	}
 	storeHost(host)
 	plugin.abi_version = C.uint32_t(pluginabi.ABIVersion)
-	plugin.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
-	plugin.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
-	plugin.shutdown = C.cliproxy_plugin_shutdown_fn(C.cliproxyPluginShutdown)
+	plugin.call = C.tosun_plugin_call_fn(C.tosunPluginCall)
+	plugin.free_buffer = C.tosun_plugin_free_fn(C.tosunPluginFree)
+	plugin.shutdown = C.tosun_plugin_shutdown_fn(C.tosunPluginShutdown)
 	return 0
 }
 
-//export cliproxyPluginCall
-func cliproxyPluginCall(method *C.char, request *C.uint8_t, size C.size_t, response *C.cliproxy_buffer) (result C.int) {
+//export tosunPluginCall
+func tosunPluginCall(method *C.char, request *C.uint8_t, size C.size_t, response *C.tosun_buffer) (result C.int) {
 	if response == nil {
 		return 1
 	}
@@ -74,15 +74,15 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, size C.size_t, respo
 	return 0
 }
 
-//export cliproxyPluginFree
-func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
+//export tosunPluginFree
+func tosunPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 	if ptr != nil {
 		C.free(ptr)
 	}
 }
 
-//export cliproxyPluginShutdown
-func cliproxyPluginShutdown() {
+//export tosunPluginShutdown
+func tosunPluginShutdown() {
 	defer func() { _ = recover() }()
 	_, _ = runtimePlugin.handle(pluginabi.MethodPluginShutdown, nil)
 }
@@ -98,7 +98,7 @@ func failure(err error) []byte {
 	return raw
 }
 
-func writeResponse(response *C.cliproxy_buffer, raw []byte) bool {
+func writeResponse(response *C.tosun_buffer, raw []byte) bool {
 	if response == nil || len(raw) == 0 {
 		return false
 	}

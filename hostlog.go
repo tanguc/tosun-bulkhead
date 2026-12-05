@@ -12,17 +12,17 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/tanguc/tosun-gateway/v8/sdk/pluginabi"
 )
 
-// copy of the host API table handed to cliproxy_plugin_init, in C memory
-var hostAPI atomic.Pointer[C.cliproxy_host_api]
+// copy of the host API table handed to tosun_plugin_init, in C memory
+var hostAPI atomic.Pointer[C.tosun_host_api]
 
-func storeHost(host *C.cliproxy_host_api) {
+func storeHost(host *C.tosun_host_api) {
 	if host == nil {
 		return
 	}
-	copied := (*C.cliproxy_host_api)(C.malloc(C.size_t(unsafe.Sizeof(C.cliproxy_host_api{}))))
+	copied := (*C.tosun_host_api)(C.malloc(C.size_t(unsafe.Sizeof(C.tosun_host_api{}))))
 	if copied == nil {
 		return
 	}
@@ -62,13 +62,13 @@ func callHost(method string, request []byte) bool {
 		cReq = C.CBytes(request)
 		defer C.free(cReq)
 	}
-	var resp C.cliproxy_buffer
-	rc := C.cpa_host_call(host, cMethod, (*C.uint8_t)(cReq), C.size_t(len(request)), &resp)
+	var resp C.tosun_buffer
+	rc := C.tosun_host_call(host, cMethod, (*C.uint8_t)(cReq), C.size_t(len(request)), &resp)
 	okEnvelope := false
 	if resp.ptr != nil {
 		var env pluginabi.Envelope
 		okEnvelope = json.Unmarshal(C.GoBytes(resp.ptr, C.int(resp.len)), &env) == nil && env.OK
-		C.cpa_host_free(host, resp.ptr, resp.len)
+		C.tosun_host_free(host, resp.ptr, resp.len)
 	}
 	return rc == 0 && (okEnvelope || resp.ptr == nil)
 }

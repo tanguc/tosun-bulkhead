@@ -183,7 +183,7 @@ type finding struct {
 // callerScope mirrors the host's session.CallerScope, the hash the host puts in
 // scheduler metadata for the client key it authenticated
 func callerScope(key string) string {
-	sum := sha256.Sum256([]byte("cli-proxy-api:caller-scope:v1\x00" + strings.TrimSpace(key)))
+	sum := sha256.Sum256([]byte("tosun-gateway:caller-scope:v1\x00" + strings.TrimSpace(key)))
 	return hex.EncodeToString(sum[:])
 }
 

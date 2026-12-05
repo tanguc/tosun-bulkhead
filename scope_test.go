@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	workKey   = "sk-client-work-0001"
+	workKey     = "sk-client-work-0001"
 	personalKey = "sk-client-personal-0001"
 	otherKey    = "sk-client-unlisted-0001"
 )
@@ -41,8 +41,8 @@ func mustPolicy(t *testing.T, cfg string) *policy {
 
 // candidate IDs shaped like the live auth dir
 var (
-	workClaude    = "claude-3f9a1c-someone@work.example.json"
-	workCopilot   = "copilot-123456.json"
+	workClaude      = "claude-3f9a1c-someone@work.example.json"
+	workCopilot     = "copilot-123456.json"
 	personalClaude  = "claude-77aa00-owner@example.org.json"
 	personalCodex   = "codex-owner@example.org-pro.json"
 	personalXAI     = "xai-OWNER@EXAMPLE.ORG.json"
@@ -50,7 +50,7 @@ var (
 	personalAPIKey  = "claude:apikey:0123456789ab"
 	personalCompat  = "openai-compatibility:nanogpt:abcdef012345"
 	allCandidateIDs = []string{workClaude, workCopilot, personalClaude, personalCodex, personalXAI, personalAG, personalAPIKey, personalCompat}
-	workIDs       = []string{workClaude, workCopilot}
+	workIDs         = []string{workClaude, workCopilot}
 )
 
 func personalIDs() []string {
@@ -73,11 +73,13 @@ func allowed(d decision, ids []string) []string {
 	return out
 }
 
-func bearer(k string) map[string][]string { return map[string][]string{"Authorization": {"Bearer " + k}} }
+func bearer(k string) map[string][]string {
+	return map[string][]string{"Authorization": {"Bearer " + k}}
+}
 
 func TestCallerScopeMatchesHostFormula(t *testing.T) {
 	// value produced by the host's session.CallerScope("sk-client-work-0001")
-	sum := sha256.Sum256([]byte("cli-proxy-api:caller-scope:v1\x00" + workKey))
+	sum := sha256.Sum256([]byte("tosun-gateway:caller-scope:v1\x00" + workKey))
 	if got := callerScope("  " + workKey + " "); got != hex.EncodeToString(sum[:]) {
 		t.Fatalf("callerScope = %s", got)
 	}
@@ -107,11 +109,11 @@ func TestPersonalRequestNeverGetsWorkCandidate(t *testing.T) {
 		headers   map[string][]string
 		principal string
 	}{
-		"unlisted bearer":             {bearer(otherKey), callerScope(otherKey)},
-		"unlisted x-api-key":          {map[string][]string{"X-Api-Key": {personalKey}}, callerScope(personalKey)},
-		"no host identity, no key":    {nil, ""},
-		"no host identity, unlisted":  {bearer(otherKey), ""},
-		"scope-like header is ignored": {map[string][]string{"Authorization": {"Bearer " + otherKey}, "X-CPA-Scope": {"work"}}, callerScope(otherKey)},
+		"unlisted bearer":              {bearer(otherKey), callerScope(otherKey)},
+		"unlisted x-api-key":           {map[string][]string{"X-Api-Key": {personalKey}}, callerScope(personalKey)},
+		"no host identity, no key":     {nil, ""},
+		"no host identity, unlisted":   {bearer(otherKey), ""},
+		"scope-like header is ignored": {map[string][]string{"Authorization": {"Bearer " + otherKey}, "X-Tosun-Scope": {"work"}}, callerScope(otherKey)},
 	}
 	for name, c := range cases {
 		d := p.decide(c.headers, c.principal, allCandidateIDs, false)
@@ -166,12 +168,12 @@ default_scope: personal`, 1)
 		reason    string
 	}{
 		// the host authenticated a key that no header carries: ?key= in the query
-		"work key only in query": {nil, callerScope(workKey), reasonKeyNotVisible},
-		"unlisted key only in query": {nil, callerScope(otherKey), reasonKeyNotVisible},
-		"query key beside an unrelated header": {bearer(otherKey), callerScope(workKey), reasonKeyNotVisible},
+		"work key only in query":                             {nil, callerScope(workKey), reasonKeyNotVisible},
+		"unlisted key only in query":                         {nil, callerScope(otherKey), reasonKeyNotVisible},
+		"query key beside an unrelated header":               {bearer(otherKey), callerScope(workKey), reasonKeyNotVisible},
 		"personal principal with work key in another header": {map[string][]string{"Authorization": {"Bearer " + otherKey}, "X-Api-Key": {workKey}}, callerScope(otherKey), reasonMixedKeys},
-		"keys of two scopes":                  {map[string][]string{"Authorization": {"Bearer " + personalKey}, "X-Api-Key": {workKey}}, callerScope(personalKey), reasonMixedKeys},
-		"keys of two scopes, no host identity": {map[string][]string{"Authorization": {"Bearer " + personalKey}, "X-Api-Key": {workKey}}, "", reasonMixedKeys},
+		"keys of two scopes":                                 {map[string][]string{"Authorization": {"Bearer " + personalKey}, "X-Api-Key": {workKey}}, callerScope(personalKey), reasonMixedKeys},
+		"keys of two scopes, no host identity":               {map[string][]string{"Authorization": {"Bearer " + personalKey}, "X-Api-Key": {workKey}}, "", reasonMixedKeys},
 	}
 	for name, c := range cases {
 		d := p.decide(c.headers, c.principal, allCandidateIDs, false)
@@ -261,7 +263,7 @@ func TestInvalidConfigs(t *testing.T) {
 		"empty":           ``,
 		"not yaml":        `scopes: [`,
 		"unknown field":   baseConfig() + "extra: 1\n",
-		"tag_header gone": baseConfig() + "tag_header: X-CPA-Scope\n",
+		"tag_header gone": baseConfig() + "tag_header: X-Tosun-Scope\n",
 		"two documents":   baseConfig() + "---\ndefault_scope: x\n",
 		"no default":      "scopes:\n  work:\n    credentials: [\"a\"]\n",
 		"bad default":     "scopes:\n  work:\n    credentials: [\"a\"]\ndefault_scope: Personal\n",
