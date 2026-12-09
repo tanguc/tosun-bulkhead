@@ -351,13 +351,13 @@ func (p *policy) requestScope(headers map[string][]string, principal string) (pl
 	}
 	sort.Strings(hashes)
 	mixed := &finding{reason: reasonMixedKeys, fields: map[string]any{"key_sha256_8": hashes}}
-	// a key in no list stands for the default scope unpinned, which a pin of
-	// the default scope must not share a request with
-	if unlisted && defaultPin {
-		return placement{}, mixed
-	}
 	if principal == "" {
-		// no authenticated identity from the host: the headers are all there is
+		// no authenticated identity from the host: the headers are all there is.
+		// a key in no list stands for the default scope unpinned, which a pin of
+		// the default scope must not share a request with
+		if unlisted && defaultPin {
+			return placement{}, mixed
+		}
 		switch len(known) {
 		case 0:
 			return placement{scope: p.defaultScope}, nil
@@ -383,6 +383,8 @@ func (p *policy) requestScope(headers map[string][]string, principal string) (pl
 		// ?key= in the query string; its scope cannot be known
 		return placement{}, &finding{reason: reasonKeyNotVisible}
 	}
+	// only listed keys can conflict; an unlisted value beside the authenticated
+	// key, such as an upstream token in Authorization, is not a client key
 	for other := range known {
 		if other != place {
 			return placement{}, mixed

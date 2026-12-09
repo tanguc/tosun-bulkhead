@@ -65,6 +65,7 @@ A pin binds client keys to a subset of one scope's credentials. Whatever model I
 ```
 
 - A request with a pin key is placed in the pin's scope as if the key were listed there. On top of the scope exclusions, every credential of that scope that matches none of the pin's globs is excluded.
+- The pin key can share a request with values in no list, such as an upstream token in `Authorization`, as long as the gateway authenticated the pin key. See Classification.
 - Pins only narrow. A credential of another scope stays excluded even when a pin glob matches it, and so does a credential claimed by two scopes.
 - A pin whose globs match no credential leaves nothing to select: the gateway answers `auth_not_found`. There is no fallback to the unpinned scope.
 - `credentials` and `client_keys_sha256` are required and non-empty; globs follow the scope rules. A key hash belongs to one scope or one pin, never both and never two pins.
@@ -80,12 +81,12 @@ The request is rejected (`account_scope_unplaceable`) when:
 
 - the authenticated key is in none of those headers, which is the case for `?key=` or `?auth_token=` in the query string
 - the headers carry keys with different placements: different scopes, two pins, or a pin key next to an unpinned listed key of the same scope, including a listed key next to the authenticated one
-- the headers carry a pin key of the default scope next to a key that is in no list
+- the authenticated key is in no list and a pin key of the default scope sits in another header
 - the plugin refused a reconfigure; every request is rejected until a valid config arrives
 
-The same key repeated in several headers is one key.
+A header value in no list that is not the authenticated key is ignored. Clients that send an upstream token in `Authorization` and the gateway key in `x-api-key` are placed by the `x-api-key` value, pinned or not. The same key repeated in several headers is one key.
 
-When the gateway sends no `caller_scope` (no client authentication configured), the header keys decide alone: one placement is used, two are rejected, none is the default scope unpinned.
+When the gateway sends no `caller_scope` (no client authentication configured), the header keys decide alone: one placement is used, two are rejected, none is the default scope unpinned. Since no key is known to be the authenticated one, a pin key of the default scope next to a value in no list is rejected.
 
 A credential that must be excluded, by its scope or by a pin, but has a blank or padded ID also rejects the request (`account_scope_unavailable`): the gateway compares IDs untrimmed against a trimmed exclusion set.
 

@@ -449,28 +449,26 @@ func TestMixedPinKeysRejected(t *testing.T) {
 		headers   map[string][]string
 		principal string
 	}{
-		"pins of two scopes":                      {two(laptopKey, teamKey), callerScope(laptopKey)},
-		"two pins of one scope":                   {two(laptopKey, ghostKey), callerScope(laptopKey)},
-		"pin and listed key of its scope":         {two(laptopKey, personalKey), callerScope(laptopKey)},
-		"listed key and pin of its scope":         {two(personalKey, laptopKey), callerScope(personalKey)},
-		"work pin and work key":                   {two(teamKey, workKey), callerScope(teamKey)},
-		"work key and work pin":                   {two(workKey, teamKey), callerScope(workKey)},
-		"pin and work key":                        {two(laptopKey, workKey), callerScope(laptopKey)},
-		"default pin and unlisted key":            {two(laptopKey, otherKey), callerScope(laptopKey)},
-		"unlisted key and default pin":            {two(otherKey, laptopKey), callerScope(otherKey)},
-		"unlisted key and work pin":               {two(otherKey, teamKey), callerScope(otherKey)},
-		"pins of two scopes, no host identity":    {two(laptopKey, teamKey), ""},
-		"two pins of one scope, no identity":      {two(laptopKey, ghostKey), ""},
-		"pin and listed key, no host identity":    {two(laptopKey, personalKey), ""},
-		"work pin and work key, no identity":      {two(teamKey, workKey), ""},
-		"default pin and unlisted, no identity":   {two(laptopKey, otherKey), ""},
-		"unlisted and default pin, no identity":   {two(otherKey, laptopKey), ""},
-		"default pin and unlisted, query key":     {two(laptopKey, otherKey), callerScope(workKey)},
-		"pin and work key in x-goog-api-key":      {map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Goog-Api-Key": {workKey}}, callerScope(laptopKey)},
-		"pin key twice beside a second pin":       {map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Api-Key": {laptopKey}, "X-Goog-Api-Key": {ghostKey}}, callerScope(laptopKey)},
-		"second laptop key beside the work pin":   {two(laptopKey2, teamKey), callerScope(laptopKey2)},
-		"ghost pin beside the listed personal":    {two(ghostKey, personalKey), callerScope(ghostKey)},
-		"default pin and unlisted in same header": {map[string][]string{"Authorization": {"Bearer " + laptopKey, "Bearer " + otherKey}}, callerScope(laptopKey)},
+		"pins of two scopes":                       {two(laptopKey, teamKey), callerScope(laptopKey)},
+		"two pins of one scope":                    {two(laptopKey, ghostKey), callerScope(laptopKey)},
+		"pin and listed key of its scope":          {two(laptopKey, personalKey), callerScope(laptopKey)},
+		"listed key and pin of its scope":          {two(personalKey, laptopKey), callerScope(personalKey)},
+		"work pin and work key":                    {two(teamKey, workKey), callerScope(teamKey)},
+		"work key and work pin":                    {two(workKey, teamKey), callerScope(workKey)},
+		"pin and work key":                         {two(laptopKey, workKey), callerScope(laptopKey)},
+		"unlisted key and default pin":             {two(otherKey, laptopKey), callerScope(otherKey)},
+		"unlisted key and work pin":                {two(otherKey, teamKey), callerScope(otherKey)},
+		"pins of two scopes, no host identity":     {two(laptopKey, teamKey), ""},
+		"two pins of one scope, no identity":       {two(laptopKey, ghostKey), ""},
+		"pin and listed key, no host identity":     {two(laptopKey, personalKey), ""},
+		"work pin and work key, no identity":       {two(teamKey, workKey), ""},
+		"default pin and unlisted, no identity":    {two(laptopKey, otherKey), ""},
+		"unlisted and default pin, no identity":    {two(otherKey, laptopKey), ""},
+		"pin and work key in x-goog-api-key":       {map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Goog-Api-Key": {workKey}}, callerScope(laptopKey)},
+		"pin key twice beside a second pin":        {map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Api-Key": {laptopKey}, "X-Goog-Api-Key": {ghostKey}}, callerScope(laptopKey)},
+		"second laptop key beside the work pin":    {two(laptopKey2, teamKey), callerScope(laptopKey2)},
+		"ghost pin beside the listed personal":     {two(ghostKey, personalKey), callerScope(ghostKey)},
+		"unlisted beside default pin, same header": {map[string][]string{"Authorization": {"Bearer " + otherKey, "Bearer " + laptopKey}}, callerScope(otherKey)},
 	}
 	for name, c := range cases {
 		d := p.decide(c.headers, c.principal, allCandidateIDs, false)
@@ -488,17 +486,66 @@ func TestMixedPinKeysRejected(t *testing.T) {
 			t.Fatalf("same pin, two keys: %+v", d)
 		}
 	}
-	// an unlisted key only conflicts with a pin of the default scope; beside a
-	// pin of another scope it is ignored, as it is beside a listed work key today
-	d := p.decide(two(teamKey, otherKey), callerScope(teamKey), allCandidateIDs, false)
-	if d.reject != "" || d.pin != "team-a" || !slices.Equal(allowed(d, allCandidateIDs), teamIDs) {
-		t.Fatalf("work pin beside unlisted key: %+v", d)
+}
+
+// with an authenticated key, unlisted header values that are not that key are
+// ignored, as they are beside a listed work key today
+func TestPinKeyBesideUnlistedValueAccepted(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	cases := map[string]struct {
+		headers map[string][]string
+		key     string
+		pin     string
+		want    []string
+	}{
+		"default pin, then unlisted":           {map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Api-Key": {otherKey}}, laptopKey, "laptop", laptopIDs},
+		"unlisted, then default pin":           {map[string][]string{"Authorization": {"Bearer " + otherKey}, "X-Api-Key": {laptopKey}}, laptopKey, "laptop", laptopIDs},
+		"default pin and unlisted, one header": {map[string][]string{"Authorization": {"Bearer " + laptopKey, "Bearer " + otherKey}}, laptopKey, "laptop", laptopIDs},
+		"work pin and unlisted":                {map[string][]string{"Authorization": {"Bearer " + teamKey}, "X-Api-Key": {otherKey}}, teamKey, "team-a", teamIDs},
+		"ghost pin and unlisted":               {map[string][]string{"X-Goog-Api-Key": {ghostKey}, "X-Api-Key": {otherKey}}, ghostKey, "ghost", nil},
+	}
+	for name, c := range cases {
+		d := p.decide(c.headers, callerScope(c.key), allCandidateIDs, false)
+		if d.reject != "" || d.pin != c.pin || !slices.Equal(allowed(d, allCandidateIDs), c.want) {
+			t.Fatalf("%s: %+v", name, d)
+		}
+	}
+}
+
+// the shape real clients send: an upstream OAuth token in Authorization, in no
+// list, and the gateway client key in X-Api-Key, which the host authenticates
+func TestRealClientShapeWithPinKey(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	const upstreamToken = "upstream-oauth-token-not-a-client-key"
+	for _, c := range []struct {
+		key, scope, pin string
+		want            []string
+	}{
+		{laptopKey, "personal", "laptop", laptopIDs},
+		{teamKey, "work", "team-a", teamIDs},
+	} {
+		h := map[string][]string{"Authorization": {"Bearer " + upstreamToken}, "X-Api-Key": {c.key}}
+		d := p.decide(h, callerScope(c.key), allCandidateIDs, false)
+		if d.reject != "" || d.scope != c.scope || d.pin != c.pin || !slices.Equal(allowed(d, allCandidateIDs), c.want) {
+			t.Fatalf("%s: %+v", c.pin, d)
+		}
+	}
+	// without a host identity nothing says which key is authoritative: an
+	// unlisted value beside a default-scope pin key stays mixed
+	h := map[string][]string{"Authorization": {"Bearer " + upstreamToken}, "X-Api-Key": {laptopKey}}
+	if d := p.decide(h, "", allCandidateIDs, false); d.reject != rejectUnplaceable || len(d.findings) != 1 || d.findings[0].reason != reasonMixedKeys {
+		t.Fatalf("no host identity: %+v", d)
+	}
+	// beside a pin of another scope it is ignored, as beside a work key today
+	h = map[string][]string{"Authorization": {"Bearer " + upstreamToken}, "X-Api-Key": {teamKey}}
+	if d := p.decide(h, "", allCandidateIDs, false); d.reject != "" || d.pin != "team-a" {
+		t.Fatalf("no host identity, work pin: %+v", d)
 	}
 }
 
 func TestPinKeyOnlyInQueryRejected(t *testing.T) {
 	p := mustPolicy(t, pinConfig())
-	for name, h := range map[string]map[string][]string{"no header": nil, "unlisted header": bearer(otherKey)} {
+	for name, h := range map[string]map[string][]string{"no header": nil, "unlisted header": bearer(otherKey), "other pin key beside unlisted": {"Authorization": {"Bearer " + ghostKey}, "X-Api-Key": {otherKey}}} {
 		d := p.decide(h, callerScope(laptopKey), allCandidateIDs, false)
 		if d.reject != rejectUnplaceable || len(d.findings) != 1 || d.findings[0].reason != reasonKeyNotVisible {
 			t.Fatalf("%s: %+v", name, d)

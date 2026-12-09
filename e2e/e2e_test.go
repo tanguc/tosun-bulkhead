@@ -593,6 +593,17 @@ func TestAccountScopeEndToEnd(t *testing.T) {
 		// shared is also served by work-a, which a pin glob matches
 		expectGroups(t, "pinned/shared", openaiChat, "shared", pinned, 40, "personal-a/up-personal-a")
 	})
+	t.Run("real client shape: upstream token in Authorization, pin key in x-api-key", func(t *testing.T) {
+		// the bearer value is in no list and not a client key; the gateway
+		// authenticates x-api-key, and the plugin must place the request in the pin
+		h := map[string]string{"Authorization": "Bearer upstream-oauth-" + sha(prompt())[:24], "x-api-key": pinnedKey}
+		expectGroups(t, "real-client/bare-model/claude", claudeMessages, "bare-model", h, 40, "personal-a/up-personal-a")
+		expectGroups(t, "real-client/bare-model/openai", openaiChat, "bare-model", h, 20, "personal-a/up-personal-a")
+		expectGroups(t, "real-client/shared/claude", claudeMessages, "shared", h, 20, "personal-a/up-personal-a")
+		// an unlisted value beside the authenticated pin key is ignored even when
+		// it is a valid client key; the plugin cannot tell it from an upstream token
+		expectGroups(t, "pinned bearer + unlisted default x-api-key", openaiChat, "bare-model", map[string]string{"Authorization": "Bearer " + pinnedKey, "x-api-key": personalKey}, 20, "personal-a/up-personal-a")
+	})
 	t.Run("unpinned default key, bare model, both providers", func(t *testing.T) {
 		expectGroups(t, "personal/bare-model", openaiChat, "bare-model", personal, 40, "personal-a/up-personal-a", "personal-b/up-personal-b")
 	})
@@ -623,7 +634,7 @@ func TestAccountScopeEndToEnd(t *testing.T) {
 		}
 	})
 	t.Run("pin key beside another placement is rejected", func(t *testing.T) {
-		expectRejected(t, "pinned bearer + unpinned default x-api-key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + pinnedKey, "x-api-key": personalKey}, chatBody("bare-model"))
+		// the authenticated key is the unlisted default key, so the pin key beside it conflicts
 		expectRejected(t, "unpinned default bearer + pinned x-api-key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + personalKey, "x-api-key": pinnedKey}, chatBody("bare-model"))
 		expectRejected(t, "pinned bearer + work x-api-key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + pinnedKey, "x-api-key": workKey}, chatBody("shared"))
 		expectRejected(t, "two pins", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + pinnedKey, "x-api-key": nowhereKey}, chatBody("bare-model"))
