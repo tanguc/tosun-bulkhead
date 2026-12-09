@@ -52,21 +52,42 @@ plugins:
 
 Scope names are lower case. Unknown fields make the config invalid.
 
+## Pins
+
+A pin binds client keys to a subset of one scope's credentials. Whatever model ID the client sends, including one it picks on its own, only those credentials can serve it.
+
+```yaml
+      pins:
+        team-a:
+          scope: work                    # optional, default_scope when omitted
+          credentials: ["claude-*@work.example.json"]
+          client_keys_sha256: ["<sha256 hex of the client API key>"]
+```
+
+- A request with a pin key is placed in the pin's scope as if the key were listed there. On top of the scope exclusions, every credential of that scope that matches none of the pin's globs is excluded.
+- Pins only narrow. A credential of another scope stays excluded even when a pin glob matches it, and so does a credential claimed by two scopes.
+- A pin whose globs match no credential leaves nothing to select: the gateway answers `auth_not_found`. There is no fallback to the unpinned scope.
+- `credentials` and `client_keys_sha256` are required and non-empty; globs follow the scope rules. A key hash belongs to one scope or one pin, never both and never two pins.
+- Pin names follow the scope name rules and cannot reuse a scope name, `default_scope` included. A `scope` that names no known scope makes the config invalid.
+
 ## Classification
 
 A credential belongs to the one scope whose globs match its ID, or to the default scope when none match. A credential matched by two scopes is excluded for every request and logged.
 
-For a request, the gateway passes `caller_scope`, a hash of the client key it authenticated. The plugin looks for that key in `Authorization` (bearer or raw, parsed like the gateway does), `x-api-key` and `x-goog-api-key`, and uses its scope, or the default scope when the key is in no scope list. No header can select a scope on its own.
+For a request, the gateway passes `caller_scope`, a hash of the client key it authenticated. The plugin looks for that key in `Authorization` (bearer or raw, parsed like the gateway does), `x-api-key` and `x-goog-api-key`, and places the request by that key: its scope, its pin's scope and pin, or the default scope unpinned when the key is in no list. No header can select a scope or a pin on its own.
 
 The request is rejected (`account_scope_unplaceable`) when:
 
 - the authenticated key is in none of those headers, which is the case for `?key=` or `?auth_token=` in the query string
-- the headers carry keys that belong to different scopes, including a listed key next to the authenticated one
+- the headers carry keys with different placements: different scopes, two pins, or a pin key next to an unpinned listed key of the same scope, including a listed key next to the authenticated one
+- the headers carry a pin key of the default scope next to a key that is in no list
 - the plugin refused a reconfigure; every request is rejected until a valid config arrives
 
-When the gateway sends no `caller_scope` (no client authentication configured), the header keys decide alone: one scope is used, two scopes are rejected, none is the default scope.
+The same key repeated in several headers is one key.
 
-A credential that must be excluded but has a blank or padded ID also rejects the request (`account_scope_unavailable`): the gateway compares IDs untrimmed against a trimmed exclusion set.
+When the gateway sends no `caller_scope` (no client authentication configured), the header keys decide alone: one placement is used, two are rejected, none is the default scope unpinned.
+
+A credential that must be excluded, by its scope or by a pin, but has a blank or padded ID also rejects the request (`account_scope_unavailable`): the gateway compares IDs untrimmed against a trimmed exclusion set.
 
 Rejections reach the client as HTTP 500 with the code in the error message, because the gateway gives scheduler rejections no status of their own.
 
@@ -98,8 +119,8 @@ go test -tags e2e ./e2e                # end to end, macOS only (sandbox-exec)
 
 `go.mod` pins tosun-gateway at a released version, so the plugin compiles against the scheduler contract the gateway runs. To build against an unreleased gateway checkout, add a `go.work` with a `replace` pointing at it.
 
-The end-to-end test (`e2e/`, build tag `e2e`) builds the gateway once from the source Go resolves for this module (override with `TOSUN_GATEWAY_DIR`, or pass a built `TOSUN_GATEWAY_BIN`) along with the plugin. It runs each gateway under `/tmp/cas*` with a scratch `HOME`, a random port, `-local-model`, and `sandbox-exec` denying all outbound traffic except localhost. Five `openai-compatibility` providers point at a mock upstream in the test process that records which provider path and upstream key each request hit. Besides the isolation checks it runs a gateway without the plugin, which must cross scopes so the checks cannot pass by accident; gateways whose required plugin is a broken file or refuses its config, which must exit without serving; and a gateway whose plugin is disabled by a config reload, which must answer 503 without reaching an upstream. Every process is killed in cleanup and checked with `pgrep`. `TOSUN_E2E_KEEP=1` keeps the scratch directories.
+The end-to-end test (`e2e/`, build tag `e2e`) builds the gateway once from the source Go resolves for this module (override with `TOSUN_GATEWAY_DIR`, or pass a built `TOSUN_GATEWAY_BIN`) along with the plugin. It runs each gateway under `/tmp/cas*` with a scratch `HOME`, a random port, `-local-model`, and `sandbox-exec` denying all outbound traffic except localhost. Five `openai-compatibility` providers point at a mock upstream in the test process that records which provider path and upstream key each request hit. Two default-scope providers serve the same bare model ID, so a pinned key must reach only its pinned provider while the unpinned key reaches both, and a pin whose globs match nothing must get `auth_not_found` without reaching an upstream. Besides the isolation checks it runs a gateway without the plugin, which must cross scopes so the checks cannot pass by accident; gateways whose required plugin is a broken file or refuses its config, which must exit without serving; and a gateway whose plugin is disabled by a config reload, which must answer 503 without reaching an upstream. Every process is killed in cleanup and checked with `pgrep`. `TOSUN_E2E_KEEP=1` keeps the scratch directories.
 
 ## Versioning
 
-Semantic versioning, starting at 0.1.0. Each release names the minimum tosun-gateway version it needs.
+Semantic versioning, starting at 0.1.0. Each release names the minimum tosun-gateway version it needs. The current version is 0.2.0, which adds pins and needs tosun-gateway 0.1.0 or later.

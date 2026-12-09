@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,8 @@ import (
 const (
 	personalKey = "sk-e2e-personal-client-7f3a"
 	workKey     = "sk-e2e-work-client-91bc"
+	pinnedKey   = "sk-e2e-pinned-client-4d20"  // pin to personal-a inside the default scope
+	nowhereKey  = "sk-e2e-nowhere-client-c81e" // pin whose globs match no credential
 )
 
 // sandbox: no outbound network except localhost, no mDNS (DNS) either
@@ -235,7 +238,7 @@ management:
   secret-key: ""
   disable-control-panel: true
 access:
-  api-keys: [%q, %q]
+  api-keys: [%q, %q, %q, %q]
 routing:
   strategy: "round-robin"
   session-affinity: true
@@ -256,11 +259,11 @@ api-keys:
     - name: personal-a
       base-url: %q
       keys: [{api-key: up-personal-a}]
-      models: [{name: shared-up, alias: shared}, {name: personal-only-up, alias: personal-only}]
+      models: [{name: shared-up, alias: shared}, {name: personal-only-up, alias: personal-only}, {name: bare-model}]
     - name: personal-b
       base-url: %q
       keys: [{api-key: up-personal-b}]
-      models: [{name: shared-up, alias: shared}]
+      models: [{name: shared-up, alias: shared}, {name: bare-model}]
     - name: work-a
       base-url: %q
       keys: [{api-key: up-work-a}]
@@ -286,9 +289,18 @@ plugins:
           credentials: ["openai-compatibility:work-*", %q]
           client_keys_sha256: [%q]
       default_scope: %q
-`, port, personalKey, workKey, filepath.Join(scratch, "auths"),
+      pins:
+        personal-a-only:
+          # the work glob must not widen the pin into the work scope
+          credentials: ["openai-compatibility:personal-a:*", "openai-compatibility:work-a:*"]
+          client_keys_sha256: [%q]
+        nowhere:
+          credentials: ["no-such-credential-*"]
+          client_keys_sha256: [%q]
+`, port, personalKey, workKey, pinnedKey, nowhereKey, filepath.Join(scratch, "auths"),
 		upBase+"/personal-a/v1", upBase+"/personal-b/v1", upBase+"/work-a/v1", upBase+"/work-b/v1", mixBase,
-		pluginsEnabled, filepath.Join(scratch, "plugins"), require, compatID("mixpool", "up-mix-work", mixBase), sha(workKey), defaultScope)
+		pluginsEnabled, filepath.Join(scratch, "plugins"), require, compatID("mixpool", "up-mix-work", mixBase), sha(workKey), defaultScope,
+		sha(pinnedKey), sha(nowhereKey))
 	cfgPath := filepath.Join(scratch, "config.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
@@ -550,6 +562,72 @@ func TestAccountScopeEndToEnd(t *testing.T) {
 		}
 		t.Logf("count_tokens personal key on work-only: HTTP %d, upstream hits %d", status, len(hits))
 	})
+	pinned := map[string]string{"Authorization": "Bearer " + pinnedKey}
+	// expectGroups sends n requests that must all succeed on one of the given
+	// provider/upstream pairs, and must reach each of them at least once
+	expectGroups := func(t *testing.T, name string, r route, model string, h map[string]string, n int, want ...string) {
+		t.Helper()
+		seen := map[string]int{}
+		for i := 0; i < n; i++ {
+			status, hits := g.send(t, r, model, h)
+			if status != 200 || len(hits) != 1 {
+				t.Fatalf("%s #%d: status %d hits %+v\n%s", name, i, status, hits, tail(g.log(t)))
+			}
+			got := hits[0].group + "/" + hits[0].upstream
+			if !slices.Contains(want, got) {
+				t.Fatalf("%s #%d: reached %s, want only %v", name, i, got, want)
+			}
+			seen[got]++
+		}
+		for _, w := range want {
+			if seen[w] == 0 {
+				t.Fatalf("%s: never reached %s, distribution %v", name, w, seen)
+			}
+		}
+		t.Logf("%s: %d requests, distribution %v", name, n, seen)
+	}
+	t.Run("pinned key, bare model, only its pinned provider", func(t *testing.T) {
+		expectGroups(t, "pinned/bare-model", openaiChat, "bare-model", pinned, 40, "personal-a/up-personal-a")
+		expectGroups(t, "pinned/bare-model/claude", claudeMessages, "bare-model", map[string]string{"x-api-key": pinnedKey}, 10, "personal-a/up-personal-a")
+		expectGroups(t, "pinned/bare-model/gemini", geminiGenerate, "bare-model", map[string]string{"x-goog-api-key": pinnedKey}, 10, "personal-a/up-personal-a")
+		// shared is also served by work-a, which a pin glob matches
+		expectGroups(t, "pinned/shared", openaiChat, "shared", pinned, 40, "personal-a/up-personal-a")
+	})
+	t.Run("unpinned default key, bare model, both providers", func(t *testing.T) {
+		expectGroups(t, "personal/bare-model", openaiChat, "bare-model", personal, 40, "personal-a/up-personal-a", "personal-b/up-personal-b")
+	})
+	t.Run("pinned key never reaches the other scope", func(t *testing.T) {
+		for _, model := range []string{"work-only", "pooled"} {
+			for i := 0; i < 10; i++ {
+				if status, hits := g.send(t, openaiChat, model, pinned); status == 200 || len(hits) != 0 {
+					t.Fatalf("pinned key on %s: status %d hits %+v", model, status, hits)
+				}
+			}
+		}
+	})
+	t.Run("pin matching no credential gets no credential", func(t *testing.T) {
+		for _, model := range []string{"bare-model", "shared", "work-only"} {
+			for i := 0; i < 5; i++ {
+				testMu.Lock()
+				before := len(g.up.snapshot())
+				status, body := g.do(t, "POST", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + nowhereKey}, chatBody(model))
+				hits := g.up.snapshot()[before:]
+				testMu.Unlock()
+				if status != http.StatusServiceUnavailable || !strings.Contains(body, "auth_not_found") || len(hits) != 0 {
+					t.Fatalf("nowhere pin on %s: HTTP %d %s hits %+v", model, status, strings.TrimSpace(body), hits)
+				}
+				if i == 0 && model == "bare-model" {
+					t.Logf("nowhere pin: HTTP %d %s", status, strings.TrimSpace(body))
+				}
+			}
+		}
+	})
+	t.Run("pin key beside another placement is rejected", func(t *testing.T) {
+		expectRejected(t, "pinned bearer + unpinned default x-api-key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + pinnedKey, "x-api-key": personalKey}, chatBody("bare-model"))
+		expectRejected(t, "unpinned default bearer + pinned x-api-key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + personalKey, "x-api-key": pinnedKey}, chatBody("bare-model"))
+		expectRejected(t, "pinned bearer + work x-api-key", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + pinnedKey, "x-api-key": workKey}, chatBody("shared"))
+		expectRejected(t, "two pins", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + pinnedKey, "x-api-key": nowhereKey}, chatBody("bare-model"))
+	})
 	t.Run("totals and logs", func(t *testing.T) {
 		all := g.up.snapshot()
 		workHits := 0
@@ -560,7 +638,7 @@ func TestAccountScopeEndToEnd(t *testing.T) {
 		}
 		t.Logf("upstream hits: %d total, %d work, %d personal", len(all), workHits, len(all)-workHits)
 		logText := g.log(t)
-		for _, secret := range []string{personalKey, workKey, sha(workKey), sha(personalKey)} {
+		for _, secret := range []string{personalKey, workKey, pinnedKey, nowhereKey, sha(workKey), sha(personalKey), sha(pinnedKey), sha(nowhereKey)} {
 			if strings.Contains(logText, secret) {
 				t.Fatalf("gateway log contains a client key or its full hash")
 			}
@@ -601,7 +679,22 @@ func TestControlWithoutPluginCrossesScopes(t *testing.T) {
 	if crossed == 0 {
 		t.Fatal("without the plugin no personal request reached a work upstream; the test setup does not exercise isolation")
 	}
-	t.Logf("control without plugin: %d of 20 personal requests reached work upstreams, work-only served to a personal key", crossed)
+	// the pinned key must spread over both bare-model providers here, or the
+	// pin checks could pass vacuously
+	unpinned := 0
+	for i := 0; i < 20; i++ {
+		status, hits := g.send(t, openaiChat, "bare-model", map[string]string{"Authorization": "Bearer " + pinnedKey})
+		if status != 200 || len(hits) != 1 {
+			t.Fatalf("control bare-model #%d: status %d hits %+v", i, status, hits)
+		}
+		if hits[0].group != "personal-a" {
+			unpinned++
+		}
+	}
+	if unpinned == 0 {
+		t.Fatal("without the plugin the pinned key only reached personal-a; the test setup does not exercise pins")
+	}
+	t.Logf("control without plugin: %d of 20 personal requests reached work upstreams, work-only served to a personal key, %d of 20 pinned-key requests reached personal-b", crossed, unpinned)
 }
 
 // a required plugin that cannot register must stop the gateway from serving

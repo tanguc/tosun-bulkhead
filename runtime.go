@@ -19,7 +19,7 @@ const pluginSchemaVersion uint32 = 11
 // bounds a scheduler.pick payload; candidate lists and headers stay far below
 const maxPickBytes = 8 << 20
 
-const pluginVersion = "0.1.0"
+const pluginVersion = "0.2.0"
 
 // logFunc receives warnings without keys, headers or bodies
 type logFunc func(level, message, callbackID string, fields map[string]any)
@@ -91,6 +91,7 @@ func pluginRegistration() registration {
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "scopes", Type: pluginapi.ConfigFieldTypeObject, Description: "Scope name to credential ID globs and client key SHA-256 hashes."},
 				{Name: "default_scope", Type: pluginapi.ConfigFieldTypeString, Description: "Scope for credentials and requests that match no listed scope."},
+				{Name: "pins", Type: pluginapi.ConfigFieldTypeObject, Description: "Pin name to a scope, credential ID globs inside it and client key SHA-256 hashes; pinned keys only reach those credentials."},
 			},
 		},
 		Capabilities: capabilities{Scheduler: true, SchedulerAcrossPriorities: true},

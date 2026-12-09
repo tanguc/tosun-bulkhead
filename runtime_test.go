@@ -306,3 +306,73 @@ func TestConcurrentPicksAndReconfigure(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestPinPickRoundTrip(t *testing.T) {
+	p, c := registered(t)
+	out, err := p.handle(pluginabi.MethodPluginReconfigure, lifecycle(pinConfig(), pluginabi.SchemaVersion))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Result struct{ Metadata pluginapi.Metadata }
+	}
+	if json.Unmarshal(out, &env) != nil || env.Result.Metadata.Version != "0.2.0" || !slices.ContainsFunc(env.Result.Metadata.ConfigFields, func(f pluginapi.ConfigField) bool { return f.Name == "pins" }) {
+		t.Fatalf("registration %s", out)
+	}
+	if !strings.Contains(c.text(), `"pins":["ghost","laptop","team-a"]`) {
+		t.Fatalf("summary does not list pins:\n%s", c.text())
+	}
+	want := map[string][]string{laptopKey: laptopIDs, teamKey: teamIDs, ghostKey: nil, otherKey: personalIDs(), workKey: workIDs}
+	for key, allow := range want {
+		out, err := p.handle(pluginabi.MethodSchedulerPick, pickReq(bearer(key), allCandidateIDs...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := decodePick(t, out)
+		if resp.Handled || resp.Reject {
+			t.Fatalf("plugin must only exclude: %+v", resp)
+		}
+		var got []string
+		for _, id := range allCandidateIDs {
+			if !slices.Contains(resp.ExcludeCandidates, id) {
+				got = append(got, id)
+			}
+		}
+		if !slices.Equal(got, allow) {
+			t.Fatalf("allowed %v, want %v", got, allow)
+		}
+	}
+	out, _ = p.handle(pluginabi.MethodSchedulerPick, pickReq(map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Api-Key": {personalKey}}, allCandidateIDs...))
+	if resp := decodePick(t, out); !resp.Handled || !resp.Reject || resp.RejectCode != rejectUnplaceable || len(resp.ExcludeCandidates) != 0 {
+		t.Fatalf("mixed pin keys: %+v", resp)
+	}
+}
+
+func TestPinLogsCarryNoSecrets(t *testing.T) {
+	p, c := registered(t)
+	if _, err := p.handle(pluginabi.MethodPluginReconfigure, lifecycle(pinConfig(), pluginabi.SchemaVersion)); err != nil {
+		t.Fatal(err)
+	}
+	reqs := [][]byte{
+		pickReq(map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Api-Key": {teamKey}}, allCandidateIDs...),
+		pickReq(map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Api-Key": {otherKey}}, allCandidateIDs...),
+		pickReq(bearer(laptopKey), personalClaude, personalXAI+" "),
+		pickReqAs(nil, callerScope(teamKey), allCandidateIDs...),
+	}
+	for _, r := range reqs {
+		if _, err := p.handle(pluginabi.MethodSchedulerPick, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := c.text()
+	for _, reason := range []string{reasonMixedKeys, reasonUnexcludableCand, reasonKeyNotVisible} {
+		if !strings.Contains(text, reason) {
+			t.Fatalf("expected %s:\n%s", reason, text)
+		}
+	}
+	for _, s := range []string{laptopKey, teamKey, otherKey, keyHash(laptopKey), keyHash(teamKey), callerScope(teamKey), "Bearer", "@example.org", "xai-", "claude-*", "copilot-"} {
+		if strings.Contains(text, s) {
+			t.Fatalf("log contains %q:\n%s", s, text)
+		}
+	}
+}

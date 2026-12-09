@@ -289,7 +289,306 @@ func TestInvalidConfigs(t *testing.T) {
 
 func TestUpperCaseHashAccepted(t *testing.T) {
 	p := mustPolicy(t, strings.Replace(baseConfig(), keyHash(workKey), strings.ToUpper(keyHash(workKey)), 1))
-	if s, _ := p.requestScope(bearer(workKey), callerScope(workKey)); s != "work" {
+	if s, _ := p.requestScope(bearer(workKey), callerScope(workKey)); s.scope != "work" {
 		t.Fatalf("scope %q", s)
+	}
+}
+
+const (
+	laptopKey  = "sk-client-pin-laptop-0001"
+	laptopKey2 = "sk-client-pin-laptop-0002"
+	teamKey    = "sk-client-pin-team-a-0001"
+	ghostKey   = "sk-client-pin-ghost-0001"
+)
+
+// pinConfig adds pins to baseConfig: laptop in the default scope with a glob
+// that also matches a work credential, team-a in work with a glob that also
+// matches a personal credential, and ghost whose glob matches nothing
+func pinConfig() string {
+	return `enabled: true
+priority: 1
+scopes:
+  work:
+    credentials: ["claude-*@work.example.json", "copilot-*.json"]
+    client_keys_sha256: ["` + keyHash(workKey) + `"]
+  personal:
+    client_keys_sha256: ["` + keyHash(personalKey) + `"]
+default_scope: personal
+pins:
+  laptop:
+    credentials: ["claude-*", "codex-*", "copilot-*.json"]
+    client_keys_sha256: ["` + keyHash(laptopKey) + `", "` + keyHash(laptopKey2) + `"]
+  team-a:
+    scope: work
+    credentials: ["copilot-*.json", "codex-*"]
+    client_keys_sha256: ["` + keyHash(teamKey) + `"]
+  ghost:
+    scope: personal
+    credentials: ["no-such-credential-*"]
+    client_keys_sha256: ["` + keyHash(ghostKey) + `"]
+`
+}
+
+var (
+	laptopIDs = []string{personalClaude, personalCodex}
+	teamIDs   = []string{workCopilot}
+)
+
+func TestPinNarrowsInsideItsScope(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	cases := []struct {
+		name       string
+		key        string
+		scope, pin string
+		want       []string
+	}{
+		{"laptop", laptopKey, "personal", "laptop", laptopIDs},
+		{"laptop second key", laptopKey2, "personal", "laptop", laptopIDs},
+		{"team-a", teamKey, "work", "team-a", teamIDs},
+	}
+	for _, c := range cases {
+		for hname, h := range map[string]map[string][]string{
+			"bearer":         bearer(c.key),
+			"x-api-key":      {"X-Api-Key": {c.key}},
+			"same key twice": {"Authorization": {"Bearer " + c.key}, "x-goog-api-key": {c.key}},
+		} {
+			for _, pr := range []string{callerScope(c.key), ""} {
+				d := p.decide(h, pr, allCandidateIDs, false)
+				if d.scope != c.scope || d.pin != c.pin || d.reject != "" {
+					t.Fatalf("%s/%s (principal %t): scope %q pin %q reject %q", c.name, hname, pr != "", d.scope, d.pin, d.reject)
+				}
+				if got := allowed(d, allCandidateIDs); !slices.Equal(got, c.want) {
+					t.Fatalf("%s/%s (principal %t): allowed %v", c.name, hname, pr != "", got)
+				}
+			}
+		}
+	}
+}
+
+func TestPinNeverWidens(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	// the laptop globs match both work credentials, the team-a glob matches a
+	// personal one; none of them may be allowed
+	d := p.decide(bearer(laptopKey), callerScope(laptopKey), allCandidateIDs, false)
+	for _, id := range workIDs {
+		if !slices.Contains(d.exclude, id) {
+			t.Fatalf("laptop pin allowed work credential %s", id)
+		}
+	}
+	d = p.decide(bearer(teamKey), callerScope(teamKey), allCandidateIDs, false)
+	if !slices.Contains(d.exclude, personalCodex) {
+		t.Fatal("team-a pin allowed a personal credential")
+	}
+	// a credential claimed by two scopes stays excluded for a pin that matches it
+	cfg := `scopes:
+  work:
+    credentials: ["claude-*@work.example.json", "copilot-*.json"]
+  acme:
+    credentials: ["claude-*.json"]
+default_scope: personal
+pins:
+  team-a:
+    scope: work
+    credentials: ["*"]
+    client_keys_sha256: ["` + keyHash(teamKey) + `"]
+`
+	p = mustPolicy(t, cfg)
+	ids := []string{workClaude, workCopilot, personalCodex}
+	d = p.decide(bearer(teamKey), callerScope(teamKey), ids, false)
+	if got := allowed(d, ids); d.reject != "" || !slices.Equal(got, []string{workCopilot}) {
+		t.Fatalf("ambiguous candidate: allowed %v reject %q", got, d.reject)
+	}
+	if len(d.findings) != 1 || d.findings[0].reason != reasonAmbiguousCand {
+		t.Fatalf("findings %+v", d.findings)
+	}
+}
+
+func TestPinMatchingNothingExcludesEverything(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	for _, pr := range []string{callerScope(ghostKey), ""} {
+		d := p.decide(bearer(ghostKey), pr, allCandidateIDs, false)
+		if d.reject != "" || d.pin != "ghost" || len(allowed(d, allCandidateIDs)) != 0 {
+			t.Fatalf("ghost pin: reject %q pin %q allowed %v", d.reject, d.pin, allowed(d, allCandidateIDs))
+		}
+	}
+}
+
+func TestUnpinnedKeysUnchangedByPins(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	for name, c := range map[string]struct {
+		key   string
+		scope string
+		want  []string
+	}{
+		"listed personal": {personalKey, "personal", personalIDs()},
+		"unlisted":        {otherKey, "personal", personalIDs()},
+		"work":            {workKey, "work", workIDs},
+	} {
+		for _, pr := range []string{callerScope(c.key), ""} {
+			d := p.decide(bearer(c.key), pr, allCandidateIDs, false)
+			if d.scope != c.scope || d.pin != "" || d.reject != "" {
+				t.Fatalf("%s: scope %q pin %q reject %q", name, d.scope, d.pin, d.reject)
+			}
+			if got := allowed(d, allCandidateIDs); !slices.Equal(got, c.want) {
+				t.Fatalf("%s: allowed %v", name, got)
+			}
+		}
+	}
+	// no headers and no host identity: default scope, unpinned
+	if d := p.decide(nil, "", allCandidateIDs, false); d.scope != "personal" || d.pin != "" || !slices.Equal(allowed(d, allCandidateIDs), personalIDs()) {
+		t.Fatalf("no key: %+v", d)
+	}
+}
+
+func TestMixedPinKeysRejected(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	two := func(a, b string) map[string][]string {
+		return map[string][]string{"Authorization": {"Bearer " + a}, "X-Api-Key": {b}}
+	}
+	cases := map[string]struct {
+		headers   map[string][]string
+		principal string
+	}{
+		"pins of two scopes":                      {two(laptopKey, teamKey), callerScope(laptopKey)},
+		"two pins of one scope":                   {two(laptopKey, ghostKey), callerScope(laptopKey)},
+		"pin and listed key of its scope":         {two(laptopKey, personalKey), callerScope(laptopKey)},
+		"listed key and pin of its scope":         {two(personalKey, laptopKey), callerScope(personalKey)},
+		"work pin and work key":                   {two(teamKey, workKey), callerScope(teamKey)},
+		"work key and work pin":                   {two(workKey, teamKey), callerScope(workKey)},
+		"pin and work key":                        {two(laptopKey, workKey), callerScope(laptopKey)},
+		"default pin and unlisted key":            {two(laptopKey, otherKey), callerScope(laptopKey)},
+		"unlisted key and default pin":            {two(otherKey, laptopKey), callerScope(otherKey)},
+		"unlisted key and work pin":               {two(otherKey, teamKey), callerScope(otherKey)},
+		"pins of two scopes, no host identity":    {two(laptopKey, teamKey), ""},
+		"two pins of one scope, no identity":      {two(laptopKey, ghostKey), ""},
+		"pin and listed key, no host identity":    {two(laptopKey, personalKey), ""},
+		"work pin and work key, no identity":      {two(teamKey, workKey), ""},
+		"default pin and unlisted, no identity":   {two(laptopKey, otherKey), ""},
+		"unlisted and default pin, no identity":   {two(otherKey, laptopKey), ""},
+		"default pin and unlisted, query key":     {two(laptopKey, otherKey), callerScope(workKey)},
+		"pin and work key in x-goog-api-key":      {map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Goog-Api-Key": {workKey}}, callerScope(laptopKey)},
+		"pin key twice beside a second pin":       {map[string][]string{"Authorization": {"Bearer " + laptopKey}, "X-Api-Key": {laptopKey}, "X-Goog-Api-Key": {ghostKey}}, callerScope(laptopKey)},
+		"second laptop key beside the work pin":   {two(laptopKey2, teamKey), callerScope(laptopKey2)},
+		"ghost pin beside the listed personal":    {two(ghostKey, personalKey), callerScope(ghostKey)},
+		"default pin and unlisted in same header": {map[string][]string{"Authorization": {"Bearer " + laptopKey, "Bearer " + otherKey}}, callerScope(laptopKey)},
+	}
+	for name, c := range cases {
+		d := p.decide(c.headers, c.principal, allCandidateIDs, false)
+		if d.reject != rejectUnplaceable || len(d.exclude) != 0 {
+			t.Fatalf("%s: reject %q exclude %v", name, d.reject, d.exclude)
+		}
+		if len(d.findings) != 1 || d.findings[0].reason != reasonMixedKeys {
+			t.Fatalf("%s: findings %+v", name, d.findings)
+		}
+	}
+	// two keys of the same pin place the request in that pin, like two keys of one scope
+	for _, pr := range []string{callerScope(laptopKey), callerScope(laptopKey2), ""} {
+		d := p.decide(two(laptopKey, laptopKey2), pr, allCandidateIDs, false)
+		if d.reject != "" || d.pin != "laptop" || !slices.Equal(allowed(d, allCandidateIDs), laptopIDs) {
+			t.Fatalf("same pin, two keys: %+v", d)
+		}
+	}
+	// an unlisted key only conflicts with a pin of the default scope; beside a
+	// pin of another scope it is ignored, as it is beside a listed work key today
+	d := p.decide(two(teamKey, otherKey), callerScope(teamKey), allCandidateIDs, false)
+	if d.reject != "" || d.pin != "team-a" || !slices.Equal(allowed(d, allCandidateIDs), teamIDs) {
+		t.Fatalf("work pin beside unlisted key: %+v", d)
+	}
+}
+
+func TestPinKeyOnlyInQueryRejected(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	for name, h := range map[string]map[string][]string{"no header": nil, "unlisted header": bearer(otherKey)} {
+		d := p.decide(h, callerScope(laptopKey), allCandidateIDs, false)
+		if d.reject != rejectUnplaceable || len(d.findings) != 1 || d.findings[0].reason != reasonKeyNotVisible {
+			t.Fatalf("%s: %+v", name, d)
+		}
+	}
+}
+
+func TestPinUnexcludableIDRejects(t *testing.T) {
+	p := mustPolicy(t, pinConfig())
+	// in the pin's scope but outside its globs, so it must be excluded
+	if d := p.decide(bearer(laptopKey), callerScope(laptopKey), []string{personalClaude, personalXAI + " "}, false); d.reject != rejectUnexcludable {
+		t.Fatalf("padded unpinned ID: %+v", d)
+	}
+	if d := p.decide(bearer(laptopKey), callerScope(laptopKey), []string{personalClaude, ""}, false); d.reject != rejectUnexcludable {
+		t.Fatalf("blank ID: %+v", d)
+	}
+	// padded but allowed by the pin: nothing to exclude, no reject
+	if d := p.decide(bearer(laptopKey), callerScope(laptopKey), []string{personalClaude + " "}, false); d.reject != "" || len(d.exclude) != 0 {
+		t.Fatalf("padded pinned ID: %+v", d)
+	}
+}
+
+func TestPinConfigs(t *testing.T) {
+	// a pin needs no explicit scope; it defaults to default_scope
+	p := mustPolicy(t, pinConfig())
+	if p.pins["laptop"].scope != "personal" || p.pins["team-a"].scope != "work" {
+		t.Fatalf("pins %+v", p.pins)
+	}
+	// the same hash twice in one pin is fine, as in one scope
+	dup := strings.Replace(pinConfig(), `["`+keyHash(teamKey)+`"]`, `["`+keyHash(teamKey)+`", "`+strings.ToUpper(keyHash(teamKey))+`"]`, 1)
+	mustPolicy(t, dup)
+	// a pin may narrow the default scope even when it is not under scopes
+	mustPolicy(t, baseConfig()+"pins:\n  laptop:\n    credentials: [\"claude-*\"]\n    client_keys_sha256: [\""+keyHash(laptopKey)+"\"]\n")
+
+	h, w := keyHash(laptopKey), keyHash(workKey)
+	pin := func(body string) string { return baseConfig() + "pins:\n" + body }
+	laptop := func(extra string) string {
+		return pin("  laptop:\n" + extra)
+	}
+	creds := "    credentials: [\"claude-*\"]\n"
+	keys := "    client_keys_sha256: [\"" + h + "\"]\n"
+	bad := map[string]string{
+		"unknown pin scope":      laptop("    scope: acme\n" + creds + keys),
+		"upper-case pin scope":   laptop("    scope: Work\n" + creds + keys),
+		"pin named like a scope": pin("  work:\n" + creds + keys),
+		"pin named like default": pin("  personal:\n" + creds + keys),
+		"bad pin name":           pin("  Laptop:\n" + creds + keys),
+		"no credentials":         laptop(keys),
+		"empty credentials":      laptop("    credentials: []\n" + keys),
+		"empty glob":             laptop("    credentials: [\" \"]\n" + keys),
+		"bad glob":               laptop("    credentials: [\"claude-[\"]\n" + keys),
+		"no keys":                laptop(creds),
+		"empty keys":             laptop(creds + "    client_keys_sha256: []\n"),
+		"raw key as hash":        laptop(creds + "    client_keys_sha256: [\"" + laptopKey + "\"]\n"),
+		"short hash":             laptop(creds + "    client_keys_sha256: [\"abcd\"]\n"),
+		"unknown pin field":      laptop(creds + keys + "    models: [\"x\"]\n"),
+		"pins not a map":         baseConfig() + "pins: [laptop]\n",
+		"hash in scope and pin":  laptop(creds + "    client_keys_sha256: [\"" + strings.ToUpper(w) + "\"]\n"),
+		"hash in two pins":       pin("  laptop:\n" + creds + keys + "  desktop:\n" + creds + keys),
+	}
+	for name, cfg := range bad {
+		_, err := parsePolicy([]byte(cfg))
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		for _, secret := range []string{laptopKey, workKey, h, w, h[:9], w[:9]} {
+			if strings.Contains(strings.ToLower(err.Error()), secret) {
+				t.Errorf("%s: error %q echoes a key or more than 8 hex of a hash", name, err)
+			}
+		}
+	}
+	for name, cfg := range map[string]string{"scope and pin": bad["hash in scope and pin"], "two pins": bad["hash in two pins"]} {
+		_, err := parsePolicy([]byte(cfg))
+		want := w[:8]
+		if name == "two pins" {
+			want = h[:8]
+		}
+		if err == nil || !strings.Contains(err.Error(), "client key hash "+want+" is listed in") {
+			t.Errorf("%s: error %v", name, err)
+		}
+	}
+}
+
+func TestSummaryListsPins(t *testing.T) {
+	s := mustPolicy(t, pinConfig()).summary()
+	if !slices.Equal(s["pins"].([]string), []string{"ghost", "laptop", "team-a"}) || s["client_keys"] != 6 {
+		t.Fatalf("summary %+v", s)
+	}
+	if s := mustPolicy(t, baseConfig()).summary(); len(s["pins"].([]string)) != 0 || s["client_keys"] != 1 {
+		t.Fatalf("summary without pins %+v", s)
 	}
 }

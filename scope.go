@@ -34,9 +34,17 @@ type rawConfig struct {
 	Priority     int                 `yaml:"priority"`
 	Scopes       map[string]rawScope `yaml:"scopes"`
 	DefaultScope string              `yaml:"default_scope"`
+	Pins         map[string]rawPin   `yaml:"pins"`
 }
 
 type rawScope struct {
+	Credentials      []string `yaml:"credentials"`
+	ClientKeysSHA256 []string `yaml:"client_keys_sha256"`
+}
+
+// rawPin narrows the keys it lists to a subset of one scope's credentials
+type rawPin struct {
+	Scope            string   `yaml:"scope"`
 	Credentials      []string `yaml:"credentials"`
 	ClientKeysSHA256 []string `yaml:"client_keys_sha256"`
 }
@@ -46,12 +54,26 @@ type scopeRule struct {
 	globs []string
 }
 
+type pinRule struct {
+	scope string
+	globs []string
+}
+
+// placement is where a client key puts a request: a scope, and a pin inside
+// it or none
+type placement struct {
+	scope string
+	pin   string
+}
+
 // policy is an immutable, validated scope configuration
 type policy struct {
 	defaultScope string
 	rules        []scopeRule
 	known        map[string]bool
 	keyScope     map[[sha256.Size]byte]string
+	pins         map[string]pinRule
+	keyPin       map[[sha256.Size]byte]string
 }
 
 func parsePolicy(raw []byte) (*policy, error) {
@@ -77,6 +99,8 @@ func parsePolicy(raw []byte) (*policy, error) {
 		defaultScope: strings.TrimSpace(cfg.DefaultScope),
 		known:        map[string]bool{},
 		keyScope:     map[[sha256.Size]byte]string{},
+		pins:         map[string]pinRule{},
+		keyPin:       map[[sha256.Size]byte]string{},
 	}
 	if !scopeNamePattern.MatchString(p.defaultScope) {
 		return nil, errors.New("default_scope must be a lower-case scope name")
@@ -130,7 +154,68 @@ func parsePolicy(raw []byte) (*policy, error) {
 	if others == 0 {
 		return nil, errors.New("at least one scope besides default_scope is required")
 	}
+	if err := p.parsePins(cfg.Pins); err != nil {
+		return nil, err
+	}
 	return p, nil
+}
+
+// parsePins runs after the scopes, so pin names and key hashes can be checked
+// against them
+func (p *policy) parsePins(raw map[string]rawPin) error {
+	names := make([]string, 0, len(raw))
+	for name := range raw {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if !scopeNamePattern.MatchString(name) {
+			return fmt.Errorf("pin name %q must be lower-case letters, digits, '-' or '_'", name)
+		}
+		if p.known[name] {
+			return fmt.Errorf("pin %q has the name of a scope", name)
+		}
+		pin := raw[name]
+		rule := pinRule{scope: strings.TrimSpace(pin.Scope)}
+		if rule.scope == "" {
+			rule.scope = p.defaultScope
+		}
+		if !p.known[rule.scope] {
+			return fmt.Errorf("pin %q names an unknown scope", name)
+		}
+		if len(pin.Credentials) == 0 {
+			return fmt.Errorf("pin %q has no credentials", name)
+		}
+		if len(pin.ClientKeysSHA256) == 0 {
+			return fmt.Errorf("pin %q has no client keys", name)
+		}
+		for _, glob := range pin.Credentials {
+			glob = strings.TrimSpace(glob)
+			if glob == "" {
+				return fmt.Errorf("pin %q has an empty credential glob", name)
+			}
+			if _, err := path.Match(glob, ""); err != nil {
+				return fmt.Errorf("pin %q has an invalid credential glob", name)
+			}
+			rule.globs = append(rule.globs, glob)
+		}
+		for _, h := range pin.ClientKeysSHA256 {
+			sum, err := decodeKeyHash(h)
+			if err != nil {
+				return fmt.Errorf("pin %q: %w", name, err)
+			}
+			hash8 := hex.EncodeToString(sum[:4])
+			if owner, dup := p.keyScope[sum]; dup {
+				return fmt.Errorf("client key hash %s is listed in scope %q and pin %q", hash8, owner, name)
+			}
+			if owner, dup := p.keyPin[sum]; dup && owner != name {
+				return fmt.Errorf("client key hash %s is listed in pins %q and %q", hash8, owner, name)
+			}
+			p.keyPin[sum] = name
+		}
+		p.pins[name] = rule
+	}
+	return nil
 }
 
 func decodeKeyHash(value string) ([sha256.Size]byte, error) {
@@ -166,6 +251,20 @@ func (p *policy) candidateScope(id string) (scope string, matched []string) {
 	}
 }
 
+// pinAllows reports whether a candidate of the pin's scope matches one of the
+// pin's globs; an unpinned placement allows every candidate of its scope
+func (p *policy) pinAllows(pin, id string) bool {
+	if pin == "" {
+		return true
+	}
+	for _, glob := range p.pins[pin].globs {
+		if ok, _ := path.Match(glob, id); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // reasons, logged without request material
 const (
 	reasonMixedKeys        = "mixed_client_keys"
@@ -188,9 +287,10 @@ func callerScope(key string) string {
 }
 
 type clientKey struct {
-	value string
-	scope string // empty when the key is in no scope list
-	hash8 string
+	value  string
+	place  placement
+	listed bool // false when the key is in no scope or pin list
+	hash8  string
 }
 
 // headerKeys returns the distinct client keys found in the headers the host
@@ -212,60 +312,83 @@ func (p *policy) headerKeys(headers map[string][]string) []clientKey {
 				continue
 			}
 			seen[key] = true
-			sum := sha256.Sum256([]byte(key))
-			keys = append(keys, clientKey{value: key, scope: p.keyScope[sum], hash8: hex.EncodeToString(sum[:4])})
+			keys = append(keys, p.lookupKey(key))
 		}
 	}
 	return keys
 }
 
-// requestScope places a request in a scope, or returns a finding when it
-// cannot be placed with certainty and must be rejected. principal is the
-// caller_scope hash of the authenticated key, empty when the host sent none.
-func (p *policy) requestScope(headers map[string][]string, principal string) (string, *finding) {
+func (p *policy) lookupKey(key string) clientKey {
+	sum := sha256.Sum256([]byte(key))
+	k := clientKey{value: key, hash8: hex.EncodeToString(sum[:4])}
+	if scope, ok := p.keyScope[sum]; ok {
+		k.place, k.listed = placement{scope: scope}, true
+	} else if pin, ok := p.keyPin[sum]; ok {
+		k.place, k.listed = placement{scope: p.pins[pin].scope, pin: pin}, true
+	}
+	return k
+}
+
+// requestScope places a request in a scope and possibly a pin, or returns a
+// finding when it cannot be placed with certainty and must be rejected.
+// principal is the caller_scope hash of the authenticated key, empty when the
+// host sent none.
+func (p *policy) requestScope(headers map[string][]string, principal string) (placement, *finding) {
 	keys := p.headerKeys(headers)
-	known := map[string]bool{}
+	known := map[placement]bool{}
 	var hashes []string
+	unlisted, defaultPin := false, false
 	for _, k := range keys {
-		if k.scope != "" {
-			known[k.scope] = true
-			hashes = append(hashes, k.hash8)
+		if !k.listed {
+			unlisted = true
+			continue
+		}
+		known[k.place] = true
+		hashes = append(hashes, k.hash8)
+		if k.place.pin != "" && k.place.scope == p.defaultScope {
+			defaultPin = true
 		}
 	}
 	sort.Strings(hashes)
+	mixed := &finding{reason: reasonMixedKeys, fields: map[string]any{"key_sha256_8": hashes}}
+	// a key in no list stands for the default scope unpinned, which a pin of
+	// the default scope must not share a request with
+	if unlisted && defaultPin {
+		return placement{}, mixed
+	}
 	if principal == "" {
 		// no authenticated identity from the host: the headers are all there is
 		switch len(known) {
 		case 0:
-			return p.defaultScope, nil
+			return placement{scope: p.defaultScope}, nil
 		case 1:
-			for scope := range known {
-				return scope, nil
+			for place := range known {
+				return place, nil
 			}
 		}
-		return "", &finding{reason: reasonMixedKeys, fields: map[string]any{"key_sha256_8": hashes}}
+		return placement{}, mixed
 	}
-	scope := ""
+	var place placement
 	for _, k := range keys {
 		if callerScope(k.value) == principal {
-			scope = k.scope
-			if scope == "" {
-				scope = p.defaultScope
+			place = k.place
+			if !k.listed {
+				place = placement{scope: p.defaultScope}
 			}
 			break
 		}
 	}
-	if scope == "" {
+	if place.scope == "" {
 		// the host authenticated a key that is not in any header, for example
 		// ?key= in the query string; its scope cannot be known
-		return "", &finding{reason: reasonKeyNotVisible}
+		return placement{}, &finding{reason: reasonKeyNotVisible}
 	}
 	for other := range known {
-		if other != scope {
-			return "", &finding{reason: reasonMixedKeys, fields: map[string]any{"key_sha256_8": hashes}}
+		if other != place {
+			return placement{}, mixed
 		}
 	}
-	return scope, nil
+	return place, nil
 }
 
 // bearerToken mirrors the host's extractBearerToken so the hashed value is
@@ -283,6 +406,7 @@ func bearerToken(header string) string {
 
 type decision struct {
 	scope    string
+	pin      string // empty when the request is not pinned
 	exclude  []string
 	reject   string // reject code, empty when the request proceeds
 	findings []finding
@@ -303,20 +427,22 @@ func (p *policy) decide(headers map[string][]string, principal string, candidate
 		d.findings = append(d.findings, finding{reason: reasonConfigRejected})
 		return d
 	}
-	scope, f := p.requestScope(headers, principal)
+	place, f := p.requestScope(headers, principal)
 	if f != nil {
 		d.reject = rejectUnplaceable
 		d.findings = append(d.findings, *f)
 		return d
 	}
-	d.scope = scope
+	d.scope, d.pin = place.scope, place.pin
 	for _, id := range candidateIDs {
 		s, matched := p.candidateScope(id)
 		if s == "" {
 			// a credential claimed by two scopes is usable by neither
 			sum := sha256.Sum256([]byte(id))
 			d.findings = append(d.findings, finding{reason: reasonAmbiguousCand, fields: map[string]any{"candidate_sha256_8": hex.EncodeToString(sum[:4]), "scopes": matched}})
-		} else if s == scope {
+		} else if s == place.scope && p.pinAllows(place.pin, id) {
+			// a pin only narrows: a candidate of another scope stays excluded
+			// even when a pin glob matches it
 			continue
 		}
 		// the host drops blank IDs from the exclusion set and compares the
@@ -337,9 +463,15 @@ func (p *policy) summary() map[string]any {
 		scopes = append(scopes, name)
 	}
 	sort.Strings(scopes)
+	pins := make([]string, 0, len(p.pins))
+	for name := range p.pins {
+		pins = append(pins, name)
+	}
+	sort.Strings(pins)
 	return map[string]any{
 		"scopes":        scopes,
 		"default_scope": p.defaultScope,
-		"client_keys":   len(p.keyScope),
+		"pins":          pins,
+		"client_keys":   len(p.keyScope) + len(p.keyPin),
 	}
 }
